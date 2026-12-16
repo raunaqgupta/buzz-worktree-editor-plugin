@@ -15,6 +15,7 @@ export const inject = ["react", "panels", "relay", "conversation", "agents", "ho
 
 const ORIGIN = "https://worktree-editor.raunaq.invalid";
 const STORE_KEY = "raunaq.worktree-editor:v1";
+const CHANGED = "raunaq.worktree-editor:changed";
 const MAX_EDIT_BYTES = 1024 * 1024;
 const DIFF_MAX_LINES = 4000;
 const CANVAS_PREFIX = "<!-- buzz-session-workspace:v1 ";
@@ -140,52 +141,76 @@ const baseName = (p) => String(p).split("/").filter(Boolean).at(-1) || p;
 
 // ---- Per-chat worktree store (this device) ---------------------------------
 
-function createStore() {
+export function createStore(storage = globalThis.localStorage) {
+  // Several copies of this module can run at once (an agent tool call and the
+  // editor needn't share one), so every read and write goes to storage: a
+  // write from a stale copy must never drop another chat's entry.
   const listeners = new Set();
-  let cache;
+  let raw, parsed = { chats: {}, saved: {} };
   const read = () => {
-    if (cache) return cache;
+    let text = null;
+    try { text = storage.getItem(STORE_KEY); } catch {}
+    if (text === raw) return parsed;
+    raw = text;
     try {
-      const v = JSON.parse(localStorage.getItem(STORE_KEY) || "{}");
-      cache = { chats: v && typeof v.chats === "object" && v.chats ? v.chats : {}, saved: v?.saved && typeof v.saved === "object" ? v.saved : {} };
+      const v = JSON.parse(text || "{}");
+      parsed = { chats: v && typeof v.chats === "object" && v.chats ? v.chats : {}, saved: v?.saved && typeof v.saved === "object" ? v.saved : {} };
     } catch {
-      cache = { chats: {}, saved: {} };
+      parsed = { chats: {}, saved: {} };
     }
-    return cache;
+    return parsed;
   };
-  const write = (next) => {
-    cache = next;
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(next)); } catch {}
-    listeners.forEach((l) => { try { l(); } catch (e) { console.warn(e); } });
+  const notify = () => listeners.forEach((l) => { try { l(); } catch (e) { console.warn(e); } });
+  /** Applies `change` to what storage holds now. */
+  const update = (change) => {
+    const next = change(read());
+    try { storage.setItem(STORE_KEY, JSON.stringify(next)); } catch {}
+    notify();
+    // Other copies in this window: the storage event only reaches other windows.
+    try { globalThis.dispatchEvent?.(new CustomEvent(CHANGED, { detail: token })); } catch {}
   };
+  const token = {};
+  const onChanged = (e) => { if (e.detail !== token) notify(); };
+  const onStorage = (e) => { if (e.key === STORE_KEY || e.key === null) notify(); };
   return {
     snapshot: read,
-    subscribe(l) { listeners.add(l); return () => listeners.delete(l); },
+    subscribe(l) {
+      listeners.add(l);
+      if (listeners.size === 1) {
+        globalThis.addEventListener?.("storage", onStorage);
+        globalThis.addEventListener?.(CHANGED, onChanged);
+      }
+      return () => {
+        listeners.delete(l);
+        if (!listeners.size) {
+          globalThis.removeEventListener?.("storage", onStorage);
+          globalThis.removeEventListener?.(CHANGED, onChanged);
+        }
+      };
+    },
     worktreeOf: (channelId) => read().chats[channelId]?.path,
     setWorktree(channelId, path) {
-      const s = read();
-      write({ ...s, chats: { ...s.chats, [channelId]: { path, at: Date.now() } } });
+      update((s) => ({ ...s, chats: { ...s.chats, [channelId]: { path, at: Date.now() } } }));
     },
     clearWorktree(channelId) {
-      const s = read();
-      const chats = { ...s.chats };
-      delete chats[channelId];
-      write({ ...s, chats });
+      update((s) => {
+        const chats = { ...s.chats };
+        delete chats[channelId];
+        return { ...s, chats };
+      });
     },
     /** Files saved from the editor and not yet committed, per worktree. */
     savedFiles: (path) => read().saved[path] || [],
     markSaved(path, rel) {
-      const s = read();
-      const list = new Set(s.saved[path] || []);
-      list.add(rel);
-      write({ ...s, saved: { ...s.saved, [path]: [...list] } });
+      update((s) => ({ ...s, saved: { ...s.saved, [path]: [...new Set([...(s.saved[path] || []), rel])] } }));
     },
     clearSaved(path, files) {
-      const s = read();
-      const left = (s.saved[path] || []).filter((f) => !files.includes(f));
-      const saved = { ...s.saved };
-      if (left.length) saved[path] = left; else delete saved[path];
-      write({ ...s, saved });
+      update((s) => {
+        const left = (s.saved[path] || []).filter((f) => !files.includes(f));
+        const saved = { ...s.saved };
+        if (left.length) saved[path] = left; else delete saved[path];
+        return { ...s, saved };
+      });
     },
     /** Chats on this device that use `path`. */
     chatsUsing(path) {

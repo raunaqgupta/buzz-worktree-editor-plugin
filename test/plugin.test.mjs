@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, symlinkSync, statS
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  WRITE_SCRIPT, relativeOk, canvasFolders, parseWorktreeList, parseStatus, lineDiff, targetFor, parseTarget,
+  createStore, WRITE_SCRIPT, relativeOk, canvasFolders, parseWorktreeList, parseStatus, lineDiff, targetFor, parseTarget,
 } from "../plugin.js";
 
 const write = (root, rel, content) =>
@@ -70,4 +70,18 @@ test("parsers", () => {
 test("lineDiff", () => {
   const d = lineDiff("a\nb\nc", "a\nB\nc");
   assert.deepEqual(d.map((r) => r.kind + r.text), [" a", "+B", "-b", " c"]);
+});
+
+test("two store copies never drop each other's chats", async () => {
+  const { createStore } = await import("../plugin.js");
+  const mem = new Map();
+  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v) };
+  const a = createStore(storage), b = createStore(storage);
+  b.snapshot(); // b has read the empty store
+  a.setWorktree("chat-a", "/a");
+  b.setWorktree("chat-b", "/b");
+  assert.equal(a.worktreeOf("chat-a"), "/a");
+  assert.equal(a.worktreeOf("chat-b"), "/b");
+  const s1 = a.snapshot();
+  assert.equal(a.snapshot(), s1, "unchanged storage gives the same snapshot");
 });
