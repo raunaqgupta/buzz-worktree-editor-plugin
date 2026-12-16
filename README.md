@@ -18,7 +18,7 @@ Buzz doesn't record a chat's worktree, so the plugin keeps one per chat on this 
 2. **From the chat Canvas.** If the chat's Canvas has project folders, the plugin lists their worktrees (`git worktree list`) to pick from.
 3. **A folder you type.** Any folder inside a git checkout works.
 
-**Change** in the editor's header forgets the chat's worktree so you can pick another.
+**Change** in the editor's header lists the current worktree's sibling worktrees and the Canvas folders' worktrees; the current one stays until you pick another, and **Cancel** goes back.
 
 ## Install
 

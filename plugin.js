@@ -336,7 +336,7 @@ export function apply(ctx) {
 
   // ---- Choosing a worktree ---------------------------------------------------
 
-  function useCandidates(session, channelId) {
+  function useCandidates(session, channelId, current) {
     const [list, setList] = React.useState({ loading: true, items: [] });
     React.useEffect(() => {
       let live = true;
@@ -349,6 +349,8 @@ export function apply(ctx) {
           }
         } catch {}
         const found = [];
+        // The current worktree's siblings first, then the Canvas's folders.
+        if (current) folders = [current, ...folders];
         for (const folder of folders) {
           try {
             const top = await topLevel(folder);
@@ -359,28 +361,30 @@ export function apply(ctx) {
         if (live) setList({ loading: false, items: found });
       })();
       return () => { live = false; };
-    }, [session, channelId]);
+    }, [session, channelId, current]);
     return list;
   }
 
-  function Chooser({ session, channelId }) {
-    const cands = useCandidates(session, channelId);
+  function Chooser({ session, channelId, current, onDone }) {
+    const cands = useCandidates(session, channelId, current);
     const [path, setPath] = React.useState("");
     const [error, setError] = React.useState("");
     const choose = async (p) => {
       setError("");
-      try { store.setWorktree(channelId, await topLevel(p)); }
+      try { store.setWorktree(channelId, await topLevel(p)); onDone?.(); }
       catch (e) { setError(String(e?.message || e)); }
     };
     return h("div", { style: { padding: inset, display: "grid", gap: 12 } },
-      h("p", { style: { margin: 0 } }, "Which worktree does this chat work in?"),
+      h("div", { style: { display: "flex", alignItems: "center", gap: 8 } },
+        h("p", { style: { margin: 0, flex: 1 } }, "Which worktree does this chat work in?"),
+        current && onDone ? Btn({ variant: "ghost", onClick: onDone }, "Cancel") : null),
       h("p", { style: muted }, "The chat's agent can set it with the worktree_editor_set tool. Or pick one here."),
       cands.loading ? h("p", { style: muted }, "Looking at the chat's project folders…")
         : cands.items.length ? h("div", { style: { display: "grid", gap: 4 } },
           cands.items.map((w) => h("button", {
-            key: w.path, type: "button", onClick: () => choose(w.path),
+            key: w.path, type: "button", onClick: () => choose(w.path), "aria-current": w.path === current || undefined,
             style: { textAlign: "left", padding: "6px 8px", borderRadius: 6, border: "1px solid var(--border-subtle, transparent)", background: "transparent", cursor: "pointer" },
-          }, h("div", { style: { fontWeight: 600 } }, w.branch || (w.detached ? "detached" : baseName(w.path))),
+          }, h("div", { style: { fontWeight: 600 } }, w.branch || (w.detached ? "detached" : baseName(w.path)), w.path === current ? " (current)" : ""),
             h("div", { style: { ...muted, fontFamily: mono } }, w.path))))
         : null,
       h("form", { style: { display: "flex", gap: 6 }, onSubmit: (e) => { e.preventDefault(); if (path.trim()) choose(path.trim()); } },
@@ -573,7 +577,7 @@ export function apply(ctx) {
         shown.length > 2000 ? h("p", { style: muted }, `Showing 2,000 of ${shown.length}. Filter to find more.`) : null));
   }
 
-  function Editor({ session, channelId, root }) {
+  function Editor({ session, channelId, root, onChange }) {
     const [nonce, setNonce] = React.useState(0);
     const refresh = () => setNonce((n) => n + 1);
     const files = useFiles(root, nonce);
@@ -597,7 +601,7 @@ export function apply(ctx) {
           ? (ui.Badge ? h(ui.Badge, { tone: "warning" }, "Agent working") : h("span", { style: muted }, "Agent working"))
           : (ui.Badge ? h(ui.Badge, { tone: "success" }, "Editable") : null),
         Btn({ variant: "ghost", onClick: refresh, "aria-label": "Reload files" }, "Reload"),
-        Btn({ variant: "ghost", onClick: () => store.clearWorktree(channelId) }, "Change")),
+        Btn({ variant: "ghost", onClick: onChange }, "Change")),
       agent.busy ? h("p", { role: "status", style: { ...muted, display: "flex", gap: 6, alignItems: "center", padding: `6px ${inset} 0` } },
         h(Icon, { paths: LOCK_ICON, size: 14 }), lockText) : null,
       files.error ? h("p", { role: "alert", style: { ...muted, padding: `8px ${inset}` } }, files.error)
@@ -611,6 +615,7 @@ export function apply(ctx) {
   function Panel({ target, channelContext, context }) {
     const state = useRelay();
     useStore();
+    const [choosing, setChoosing] = React.useState(false);
     const channelId = parseTarget(target)?.channelId || channelContext?.channelId || context?.channelId;
     if (ctx.panels.useTabTitle) ctx.panels.useTabTitle("Worktree editor", h(Icon, { paths: FILE_ICON, size: 14 }));
     const session = state?.status === "ready" ? state.session : undefined;
@@ -619,9 +624,10 @@ export function apply(ctx) {
     if (!ctx.host.spawn || !ctx.host.readFile)
       return h("div", { style: { padding: inset } }, h("p", { style: muted }, "The worktree editor needs the Buzz desktop app."));
     const root = store.worktreeOf(channelId);
-    return root
-      ? h(Editor, { key: `${channelId}:${root}`, session, channelId, root })
-      : h(Chooser, { session, channelId });
+    // Change keeps the current worktree until another is picked.
+    return root && !choosing
+      ? h(Editor, { key: `${channelId}:${root}`, session, channelId, root, onChange: () => setChoosing(true) })
+      : h(Chooser, { session, channelId, current: root, onDone: () => setChoosing(false) });
   }
 
   ctx.panels.register({
