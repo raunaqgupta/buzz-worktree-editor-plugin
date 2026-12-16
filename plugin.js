@@ -244,7 +244,10 @@ export function apply(ctx) {
       timer = setTimeout(() => { proc.kill().catch(() => {}); resolve("timeout"); }, timeoutMs);
     });
     try {
-      await proc.end(input ?? "");
+      // A quick command can exit before its stdin is closed, and the host then
+      // answers "No such process". Its exit code and output still count. A
+      // write that fails while it runs ends in the timeout below.
+      try { await proc.end(input ?? ""); } catch {}
       const code = await Promise.race([proc.exited, timeout]);
       if (code === "timeout") throw new Error(`${id} ${args[0] || ""} took too long`);
       return { code, stdout, stderr };
