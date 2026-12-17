@@ -723,21 +723,6 @@ export function apply(ctx) {
     component: Panel,
   });
 
-  // ---- Unsaved edits hold back prompts ------------------------------------
-  // A prompt sent while the chat's worktree has unsaved edits would start the
-  // agent on files without them, and lock the editor. Refuse it instead; the
-  // draft stays in the composer.
-  ctx.conversation.registerSendGate({
-    id: "unsaved-edits",
-    hold(message) {
-      const root = store.worktreeOf(message.channelId);
-      const files = root ? store.draftFiles(root) : [];
-      if (!files.length) return false;
-      const names = files.length <= 3 ? files.join(", ") : `${files.slice(0, 3).join(", ")} and ${files.length - 3} more`;
-      return { refuse: `You have unsaved edits in the Worktree editor (${names}). Save or revert them first, so the agent works with them.` };
-    },
-  });
-
   // ---- Link card -------------------------------------------------------------
 
   function Card({ url, open, dismiss, report }) {
