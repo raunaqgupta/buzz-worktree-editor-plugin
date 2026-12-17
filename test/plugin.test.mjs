@@ -85,3 +85,17 @@ test("two store copies never drop each other's chats", async () => {
   const s1 = a.snapshot();
   assert.equal(a.snapshot(), s1, "unchanged storage gives the same snapshot");
 });
+
+test("drafts persist per worktree file and clear", async () => {
+  const { createStore, textHash } = await import("../plugin.js");
+  const mem = new Map();
+  const storage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v), removeItem: (k) => mem.delete(k) };
+  const a = createStore(storage), b = createStore(storage);
+  assert.ok(a.setDraft("/w", "src/a.txt", textHash("old"), "new text"));
+  assert.deepEqual(b.draftFiles("/w"), ["src/a.txt"]);
+  assert.deepEqual(b.draftOf("/w", "src/a.txt"), { base: textHash("old"), text: "new text" });
+  b.clearDraft("/w", "src/a.txt");
+  assert.deepEqual(a.draftFiles("/w"), []);
+  assert.equal(a.draftOf("/w", "src/a.txt"), undefined);
+  assert.notEqual(textHash("ab"), textHash("ba"));
+});

@@ -16,6 +16,14 @@ export const inject = ["react", "panels", "relay", "conversation", "agents", "ho
 const ORIGIN = "https://worktree-editor.raunaq.invalid";
 const STORE_KEY = "raunaq.worktree-editor:v1";
 const CHANGED = "raunaq.worktree-editor:changed";
+const draftKey = (path, rel) => `raunaq.worktree-editor:draft:${path}\0${rel}`;
+
+/** A short fingerprint of a text (FNV-1a, 32-bit, with its length). */
+export function textHash(text) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193) >>> 0; }
+  return `${text.length}:${h.toString(16)}`;
+}
 const MAX_EDIT_BYTES = 1024 * 1024;
 const DIFF_MAX_LINES = 4000;
 const CANVAS_PREFIX = "<!-- buzz-session-workspace:v1 ";
@@ -154,9 +162,10 @@ export function createStore(storage = globalThis.localStorage) {
     raw = text;
     try {
       const v = JSON.parse(text || "{}");
-      parsed = { chats: v && typeof v.chats === "object" && v.chats ? v.chats : {}, saved: v?.saved && typeof v.saved === "object" ? v.saved : {} };
+      const obj = (x) => (x && typeof x === "object" ? x : {});
+      parsed = { chats: obj(v?.chats), saved: obj(v?.saved), drafts: obj(v?.drafts) };
     } catch {
-      parsed = { chats: {}, saved: {} };
+      parsed = { chats: {}, saved: {}, drafts: {} };
     }
     return parsed;
   };
@@ -210,6 +219,34 @@ export function createStore(storage = globalThis.localStorage) {
         const saved = { ...s.saved };
         if (left.length) saved[path] = left; else delete saved[path];
         return { ...s, saved };
+      });
+    },
+    /** Unsaved edits, kept outside the editor so closing it, reloading Buzz or
+     * the agent starting never loses them. The text is stored under its own key;
+     * the index holds the hash of the file's text the edits started from. */
+    draftFiles: (path) => Object.keys(read().drafts[path] || {}),
+    draftOf(path, rel) {
+      const base = read().drafts[path]?.[rel];
+      if (typeof base !== "string") return undefined;
+      let text = null;
+      try { text = storage.getItem(draftKey(path, rel)); } catch {}
+      return typeof text === "string" ? { base, text } : undefined;
+    },
+    setDraft(path, rel, base, text) {
+      try { storage.setItem(draftKey(path, rel), text); } catch { return false; }
+      if (read().drafts[path]?.[rel] !== base)
+        update((s) => ({ ...s, drafts: { ...s.drafts, [path]: { ...(s.drafts[path] || {}), [rel]: base } } }));
+      return true;
+    },
+    clearDraft(path, rel) {
+      try { storage.removeItem?.(draftKey(path, rel)); } catch {}
+      if (read().drafts[path]?.[rel] === undefined) return;
+      update((s) => {
+        const files = { ...(s.drafts[path] || {}) };
+        delete files[rel];
+        const drafts = { ...s.drafts };
+        if (Object.keys(files).length) drafts[path] = files; else delete drafts[path];
+        return { ...s, drafts };
       });
     },
     /** Chats on this device that use `path`. */
@@ -437,37 +474,73 @@ export function apply(ctx) {
   }
 
   function FileEditor({ root, rel, locked, lockCheck, onBack, onSaved }) {
+    // doc.text is the file as last read from disk; text is what's in the editor.
     const [doc, setDoc] = React.useState({ loading: true });
     const [text, setText] = React.useState("");
     const [view, setView] = React.useState("edit");
     const [msg, setMsg] = React.useState("");
     const [saving, setSaving] = React.useState(false);
-    const [leaving, setLeaving] = React.useState(false);
-    React.useEffect(() => { setLeaving(false); }, [text]);
     React.useEffect(() => {
       let live = true;
       setDoc({ loading: true }); setMsg(""); setView("edit");
       readText(root, rel).then(
-        (t) => { if (live) { setDoc({ text: t }); setText(t); } },
+        (t) => {
+          if (!live) return;
+          const draft = store.draftOf(root, rel);
+          if (!draft) { setDoc({ text: t }); setText(t); return; }
+          setText(draft.text);
+          const conflict = draft.base !== textHash(t);
+          setDoc({ text: t, conflict });
+          setMsg(conflict
+            ? "This file changed on disk after you started editing it. Changes compares your edits with the file as it is now."
+            : "Restored your unsaved edits.");
+        },
         (e) => { if (live) setDoc({ error: String(e?.message || e) }); });
       return () => { live = false; };
     }, [root, rel]);
     const dirty = doc.text !== undefined && text !== doc.text;
+
+    // Keep unsaved edits in storage as they're typed, so nothing is lost when
+    // the editor closes, Buzz reloads or the agent starts.
+    const pending = React.useRef(null);
+    const flush = React.useCallback(() => {
+      const p = pending.current;
+      pending.current = null;
+      if (!p) return;
+      if (p.text === p.disk) store.clearDraft(root, rel);
+      else if (!store.setDraft(root, rel, p.base, p.text))
+        setMsg("Couldn't keep a copy of your edits on this device: save them soon.");
+    }, [root, rel]);
+    React.useEffect(() => {
+      if (doc.text === undefined) return;
+      const base = doc.conflict ? store.draftOf(root, rel)?.base ?? textHash(doc.text) : textHash(doc.text);
+      pending.current = { text, disk: doc.text, base };
+      const t = setTimeout(flush, 300);
+      return () => clearTimeout(t);
+    }, [text, doc, flush]);
+    React.useEffect(() => flush, [flush]);
+
     const diff = React.useMemo(() => (view === "diff" && dirty ? lineDiff(doc.text, text) : null), [view, dirty, doc.text, text]);
 
+    const discard = () => { pending.current = null; store.clearDraft(root, rel); setText(doc.text); setDoc({ text: doc.text }); setView("edit"); setMsg(""); };
+    const keepMine = () => { setDoc({ text: doc.text }); setMsg("Your edits now apply to the file as it is on disk. Check Changes, then Save."); };
+
     const save = async () => {
-      if (!dirty || saving) return;
-      if (lockCheck()) { setMsg("The agent started working. Your edits are kept here; save once it's done."); return; }
+      if (!dirty || saving || doc.conflict) return;
+      if (lockCheck()) { setMsg("The agent started working. Your edits are kept; save once it's done."); return; }
       setSaving(true); setMsg("");
       try {
-        // Refuse to overwrite a change made on disk since the file was opened.
+        // Refuse to overwrite a change made on disk since the file was read.
         const onDisk = await readText(root, rel);
         if (onDisk !== doc.text) {
-          setMsg("This file changed on disk since you opened it. Copy your edits, then reopen it.");
+          setDoc({ text: onDisk, conflict: true });
+          setMsg("This file changed on disk since you opened it. Changes compares your edits with it as it is now.");
           return;
         }
         const r = await run("sh", ["-c", WRITE_SCRIPT, "worktree-editor-write", root, rel], { input: text });
         if (r.code !== 0) throw new Error(r.stderr.trim() || "Save failed");
+        pending.current = null;
+        store.clearDraft(root, rel);
         setDoc({ text }); store.markSaved(root, rel); setMsg("Saved."); onSaved();
       } catch (e) {
         setMsg(String(e?.message || e));
@@ -482,15 +555,15 @@ export function apply(ctx) {
 
     return h("div", { style: { display: "flex", flexDirection: "column", flex: 1, minHeight: 0, gap: 8, padding: `8px ${inset}` } },
       h("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
-        Btn({ variant: "ghost", onClick: () => {
-          if (!dirty || leaving) return onBack();
-          setLeaving(true); setMsg("You have unsaved edits. Press Files again to discard them.");
-        } }, "← Files"),
+        Btn({ variant: "ghost", onClick: () => { flush(); onBack(); } }, "← Files"),
         h("code", { style: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 12 }, title: rel }, rel, dirty ? " •" : ""),
         dirty ? Btn({ variant: "ghost", onClick: () => setView(view === "diff" ? "edit" : "diff") }, view === "diff" ? "Edit" : "Changes") : null,
-        dirty ? Btn({ variant: "ghost", onClick: () => { setText(doc.text); setView("edit"); } }, "Revert") : null,
-        Btn({ onClick: save, disabled: locked || !dirty || saving }, saving ? "Saving…" : "Save")),
+        dirty ? Btn({ variant: "ghost", onClick: discard }, "Revert") : null,
+        Btn({ onClick: save, disabled: locked || !dirty || saving || !!doc.conflict }, saving ? "Saving…" : "Save")),
       msg ? h("p", { role: "status", style: muted }, msg) : null,
+      doc.conflict ? h("div", { style: { display: "flex", gap: 6, flexWrap: "wrap" } },
+        Btn({ onClick: keepMine }, "Keep my edits"),
+        Btn({ variant: "ghost", onClick: discard }, "Use the file on disk")) : null,
       doc.loading ? h("p", { style: muted }, "Loading…")
         : doc.error ? h("p", { style: muted }, doc.error)
         : view === "diff" && dirty ? h(Diff, { rows: diff })
@@ -547,7 +620,7 @@ export function apply(ctx) {
       msg ? h("p", { role: "status", style: muted }, msg) : null);
   }
 
-  function FileList({ files, status, saved, onOpen }) {
+  function FileList({ files, status, saved, drafts, onOpen }) {
     const [q, setQ] = React.useState("");
     const [changedOnly, setChangedOnly] = React.useState(false);
     const shown = React.useMemo(() => {
@@ -572,7 +645,8 @@ export function apply(ctx) {
           },
           h("span", { style: { width: 18, flex: "none", fontFamily: mono, fontSize: 11, color: code ? "var(--text-warning, #b80)" : "transparent" } }, code ? code.trim() || "M" : "·"),
           h("span", { style: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontFamily: mono, fontSize: 12 } }, f),
-          saved.includes(f) ? h("span", { style: muted }, "saved") : null);
+          drafts.includes(f) ? h("span", { style: { ...muted, color: "var(--text-warning, #b80)" } }, "unsaved")
+            : saved.includes(f) ? h("span", { style: muted }, "saved") : null);
         }) : h("p", { style: muted }, files.length ? "No files match." : "No files."),
         shown.length > 2000 ? h("p", { style: muted }, `Showing 2,000 of ${shown.length}. Filter to find more.`) : null));
   }
@@ -608,7 +682,7 @@ export function apply(ctx) {
         : files.loading ? h("p", { style: { ...muted, padding: `8px ${inset}` } }, "Reading the worktree…")
         : open ? h(FileEditor, { key: open, root, rel: open, locked: agent.busy, lockCheck: agent.check,
           onBack: () => setOpen(null), onSaved: refresh })
-        : h(FileList, { files: files.files, status: files.status, saved, onOpen: (f) => relativeOk(f) && setOpen(f) }),
+        : h(FileList, { files: files.files, status: files.status, saved, drafts: store.draftFiles(root), onOpen: (f) => relativeOk(f) && setOpen(f) }),
       h(CommitBar, { root, branch: files.branch, locked: agent.busy, lockCheck: agent.check, onDone: refresh }));
   }
 
@@ -647,6 +721,21 @@ export function apply(ctx) {
     channelPlacement: "tab",
     keepOpen: true,
     component: Panel,
+  });
+
+  // ---- Unsaved edits hold back prompts ------------------------------------
+  // A prompt sent while the chat's worktree has unsaved edits would start the
+  // agent on files without them, and lock the editor. Refuse it instead; the
+  // draft stays in the composer.
+  ctx.conversation.registerSendGate({
+    id: "unsaved-edits",
+    hold(message) {
+      const root = store.worktreeOf(message.channelId);
+      const files = root ? store.draftFiles(root) : [];
+      if (!files.length) return false;
+      const names = files.length <= 3 ? files.join(", ") : `${files.slice(0, 3).join(", ")} and ${files.length - 3} more`;
+      return { refuse: `You have unsaved edits in the Worktree editor (${names}). Save or revert them first, so the agent works with them.` };
+    },
   });
 
   // ---- Link card -------------------------------------------------------------
